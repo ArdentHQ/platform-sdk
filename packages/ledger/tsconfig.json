@@ -1,7 +1,15 @@
 {
 	"extends": "../../tsconfig.json",
 	"compilerOptions": {
+		"baseUrl": ".",
 		"outDir": "distribution/esm",
+		// TypeScript 4.5 ignores the "exports" map these packages use to point at their types.
+		"paths": {
+			"@ledgerhq/device-management-kit": ["node_modules/@ledgerhq/device-management-kit/lib/types/index.d.ts"],
+			"@ledgerhq/device-transport-kit-web-hid": [
+				"node_modules/@ledgerhq/device-transport-kit-web-hid/lib/types/index.d.ts"
+			]
+		},
 		"typeRoots": ["./node_modules/@types"]
 	},
 	"include": ["source/**/**.ts"]
