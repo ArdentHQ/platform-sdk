@@ -1,18 +1,154 @@
-// Based on https://github.com/near/near-ledger-js/blob/master/supportedTransports.js
-import LedgerHID from "@ledgerhq/hw-transport-webhid";
-import LedgerUSB from "@ledgerhq/hw-transport-webusb";
-import platform from "platform";
+import type { DeviceManagementKit, DeviceSessionId, DiscoveredDevice } from "@ledgerhq/device-management-kit";
+import { DeviceManagementKitBuilder } from "@ledgerhq/device-management-kit";
+import { webHidTransportFactory } from "@ledgerhq/device-transport-kit-web-hid";
+import type { Observer, Subscription } from "@ledgerhq/hw-transport";
+import Transport from "@ledgerhq/hw-transport";
+import { filter, firstValueFrom, timeout } from "rxjs";
 
-export class LedgerTransportFactory {
-	public async supportedTransport(): Promise<typeof LedgerHID | typeof LedgerUSB> {
-		const [supportsHID, supportsUSB] = await Promise.all([this.#supportsHID(), this.#supportsUSB()]);
+const LEDGER_VENDOR_ID = 0x2c_97;
+const AVAILABLE_DEVICES_TIMEOUT = 5000;
 
-		if (supportsHID) {
-			return LedgerHID;
+interface LedgerDescriptorEvent {
+	type: "add";
+	descriptor: string;
+	deviceModel: { id: string; productName: string };
+}
+
+type HidNavigator = Navigator & {
+	hid?: { getDevices: () => Promise<Array<{ vendorId: number }>> };
+};
+
+let deviceManagementKit: DeviceManagementKit | undefined;
+
+const getDeviceManagementKit = (): DeviceManagementKit => {
+	deviceManagementKit ??= new DeviceManagementKitBuilder().addTransport(webHidTransportFactory).build();
+
+	return deviceManagementKit;
+};
+
+const hasGrantedDevices = async (): Promise<boolean> => {
+	const devices = (await (navigator as HidNavigator).hid?.getDevices()) ?? [];
+
+	return devices.some(({ vendorId }) => vendorId === LEDGER_VENDOR_ID);
+};
+
+const findGrantedDevice = async (): Promise<DiscoveredDevice | undefined> => {
+	if (!(await hasGrantedDevices())) {
+		return undefined;
+	}
+
+	const devices = await firstValueFrom(
+		getDeviceManagementKit()
+			.listenToAvailableDevices({})
+			.pipe(
+				filter((availableDevices) => availableDevices.length > 0),
+				timeout({ first: AVAILABLE_DEVICES_TIMEOUT }),
+			),
+	);
+
+	return devices[0];
+};
+
+const requestDevice = async (): Promise<DiscoveredDevice> =>
+	(await findGrantedDevice()) ?? (await firstValueFrom(getDeviceManagementKit().startDiscovering({})));
+
+const toDescriptorEvent = (device: DiscoveredDevice): LedgerDescriptorEvent => ({
+	descriptor: device.id,
+	deviceModel: {
+		id: device.deviceModel.model,
+		productName: device.deviceModel.name,
+	},
+	type: "add",
+});
+
+// Bridges the APDU-level `hw-transport` API, used by the coin apps, to Ledger's Device Management Kit.
+export class DeviceManagementKitTransport extends Transport {
+	readonly #sessionId: DeviceSessionId;
+
+	public constructor(sessionId: DeviceSessionId) {
+		super();
+		this.#sessionId = sessionId;
+	}
+
+	public override async exchange(apdu: Buffer): Promise<Buffer> {
+		const response = await getDeviceManagementKit().sendApdu({
+			apdu: new Uint8Array(apdu),
+			sessionId: this.#sessionId,
+		});
+
+		return Buffer.concat([Buffer.from(response.data), Buffer.from(response.statusCode)]);
+	}
+
+	public override async close(): Promise<void> {
+		try {
+			await getDeviceManagementKit().disconnect({ sessionId: this.#sessionId });
+		} catch {
+			// Session is already closed.
+		}
+	}
+}
+
+export const WebHidTransport = {
+	isSupported: async (): Promise<boolean> => getDeviceManagementKit().isEnvironmentSupported(),
+
+	list: async (): Promise<Array<{ close: () => Promise<void> }>> =>
+		getDeviceManagementKit()
+			.listConnectedDevices()
+			.map(({ sessionId }) => ({
+				close: () => getDeviceManagementKit().disconnect({ sessionId }),
+			})),
+
+	// Must be called in the context of a UI click, as it may trigger the native permission dialog.
+	listen: (observer: Observer<LedgerDescriptorEvent>): Subscription => {
+		let isUnsubscribed = false;
+
+		void (async () => {
+			try {
+				const device = await requestDevice();
+
+				if (!isUnsubscribed) {
+					observer.next(toDescriptorEvent(device));
+					observer.complete();
+				}
+			} catch (error) {
+				if (!isUnsubscribed) {
+					observer.error(error);
+				}
+			}
+		})();
+
+		return {
+			unsubscribe: () => {
+				isUnsubscribed = true;
+			},
+		};
+	},
+
+	openConnected: async (): Promise<DeviceManagementKitTransport | null> => {
+		const dmk = getDeviceManagementKit();
+		const [connectedDevice] = dmk.listConnectedDevices();
+
+		if (connectedDevice) {
+			return new DeviceManagementKitTransport(connectedDevice.sessionId);
 		}
 
-		if (supportsUSB) {
-			return LedgerUSB;
+		const device = await findGrantedDevice();
+
+		if (!device) {
+			return null;
+		}
+
+		// The refresher polls the device in the background, which would interleave with multi-APDU flows.
+		const sessionId = await dmk.connect({ device, sessionRefresherOptions: { isRefresherDisabled: true } });
+
+		return new DeviceManagementKitTransport(sessionId);
+	},
+};
+
+export class LedgerTransportFactory {
+	public async supportedTransport(): Promise<typeof WebHidTransport> {
+		if (await this.#supportsHID()) {
+			return WebHidTransport;
 		}
 
 		throw new Error("No transports appear to be supported.");
@@ -20,19 +156,7 @@ export class LedgerTransportFactory {
 
 	async #supportsHID(): Promise<boolean> {
 		try {
-			return await LedgerHID.isSupported();
-		} catch {
-			return false;
-		}
-	}
-
-	async #supportsUSB(): Promise<boolean> {
-		try {
-			if (await LedgerUSB.isSupported()) {
-				return platform.os?.family !== "Windows" && platform.name !== "Opera";
-			}
-
-			return false;
+			return await WebHidTransport.isSupported();
 		} catch {
 			return false;
 		}
